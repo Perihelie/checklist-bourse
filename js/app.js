@@ -110,9 +110,23 @@ function route() {
 }
 
 // ───────── Accueil ─────────
+let homeSort = 'recent';
+const SORTS = {
+  recent: (a, b) => b.updated.localeCompare(a.updated),
+  score: (a, b) => sortScore(b) - sortScore(a),
+  weight: (a, b) => (b.position?.weight ?? -1) - (a.position?.weight ?? -1),
+  name: (a, b) => (a.data?.name || a.symbol).localeCompare(b.data?.name || b.symbol),
+};
+
+function sortScore(a) {
+  const s = computeScore(a);
+  return s.total && s.answered / s.total >= 0.25 ? s.score ?? -1 : -1;
+}
+
 function renderHome() {
   document.title = 'Checklist Bourse';
-  const list = Object.values(store.analyses).sort((a, b) => b.updated.localeCompare(a.updated));
+  const list = Object.values(store.analyses).sort(SORTS[homeSort]);
+  const missing = list.filter((a) => !a.data).length;
   $('#main').innerHTML = `
     <section class="hero">
       <h1>Analyser une valeur</h1>
@@ -125,18 +139,61 @@ function renderHome() {
       <blockquote>${esc(store.settings.thesis)}</blockquote>
     </section>
     <section>
-      <h2>Mes analyses ${list.length ? `<span class="muted small">(${list.length})</span>` : ''}</h2>
+      <div class="row-between wrap list-head">
+        <h2>Mes analyses ${list.length ? `<span class="muted small">(${list.length})</span>` : ''}</h2>
+        ${list.length ? `<div class="row gap wrap small">
+          <label>Trier par <select id="homeSort" class="sort">
+            ${[['recent', 'Récentes'], ['score', 'Score'], ['weight', 'Poids en portefeuille'], ['name', 'Nom']]
+              .map(([k, l]) => `<option value="${k}" ${homeSort === k ? 'selected' : ''}>${l}</option>`).join('')}
+          </select></label>
+          <button class="btn small-btn" data-action="refresh-all">↻ ${missing ? `Charger les données (${missing})` : 'Tout actualiser'}</button>
+        </div>` : ''}
+      </div>
+      <div id="bulkStatus" class="small muted"></div>
       ${list.length ? `<div class="grid">${list.map(homeCard).join('')}</div>`
         : '<p class="muted">Aucune analyse pour l’instant. Elles restent enregistrées dans ce navigateur.</p>'}
     </section>`;
   bindSearch();
+  $('#homeSort')?.addEventListener('change', (e) => { homeSort = e.target.value; renderHome(); });
+}
+
+// Charge (ou actualise) les données de toutes les analyses, une par une.
+let bulkRunning = false;
+async function refreshAll(onlyMissing) {
+  if (bulkRunning) return;
+  bulkRunning = true;
+  const todo = Object.values(store.analyses).filter((a) => !onlyMissing || !a.data);
+  let ok = 0, ko = [];
+  for (const [i, a] of todo.entries()) {
+    const st = $('#bulkStatus');
+    if (st) st.textContent = `Chargement ${i + 1}/${todo.length} : ${a.data?.name || a.symbol}…`;
+    try { a.data = await loadCompany(a.symbol); a.dataError = null; ok++; }
+    catch (e) { a.dataError = e.message; ko.push(a.symbol); }
+    save();
+  }
+  bulkRunning = false;
+  if (!location.hash.replace(/^#\/?/, '')) {
+    renderHome();
+    $('#bulkStatus').textContent = `${ok} valeur(s) chargée(s)` + (ko.length ? ` · échec : ${ko.join(', ')}` : '');
+  }
+}
+
+function positionLine(p) {
+  if (!p) return '';
+  const cls = p.pnl == null ? '' : p.pnl >= 0 ? 'pos' : 'neg';
+  return `${esc(p.envelope || '')}${p.weight != null ? ` · ${fmtPct(p.weight)} du portefeuille` : ''}` +
+    (p.pnl != null ? ` · <span class="${cls}">${p.pnl >= 0 ? '+' : ''}${fmtPct(p.pnl)}</span>` : '');
 }
 
 function homeCard(a) {
   const s = computeScore(a), v = verdict(s.score);
+  const enough = s.total && s.answered / s.total >= 0.25;
   return `<a class="card company-card" href="#/${encodeURIComponent(a.symbol)}">
-    <div class="row-between"><strong>${esc(a.data?.name || a.symbol)}</strong><span class="score-pill ${v.cls}">${pct0(s.score)}</span></div>
+    <div class="row-between"><strong>${esc(a.data?.name || a.symbol)}</strong>
+      ${enough ? `<span class="score-pill ${v.cls}">${pct0(s.score)}</span>` : '<span class="score-pill neutral small">À compléter</span>'}</div>
     <div class="muted small">${esc(a.symbol)} · ${s.answered}/${s.total} critères · ${new Date(a.updated).toLocaleDateString('fr-FR')}</div>
+    ${a.position ? `<div class="small">💼 ${positionLine(a.position)}</div>` : ''}
+    ${!a.data ? '<div class="small muted">Données financières non chargées</div>' : ''}
     ${s.flags.length ? `<div class="small flag-text">🚩 ${s.flags.length} drapeau(x) rouge(s)</div>` : ''}
   </a>`;
 }
@@ -234,6 +291,8 @@ function renderAnalysis() {
           </div>
         </header>
 
+        ${a.position ? positionCard(a.position) : ''}
+
         <section class="card">
           <label class="field"><span>Ma thèse sur ${esc(d?.name || a.symbol)} <span class="muted small">(1 à 3 phrases)</span></span>
             <textarea data-field="thesis" rows="2" placeholder="Pourquoi cette entreprise ? Qu’est-ce que le marché ne voit pas ?">${esc(a.thesis)}</textarea></label>
@@ -253,6 +312,24 @@ function renderAnalysis() {
 
       <aside class="analysis-side">${scorePanel(s)}</aside>
     </div>`;
+}
+
+function positionCard(p) {
+  const item = (label, v, cls = '') => (v == null || v === '' ? '' : `<div><span class="muted small">${label}</span><strong class="${cls}">${esc(v)}</strong></div>`);
+  return `<section class="card position">
+    <div class="row-between wrap"><h2>💼 Ma position</h2>
+      <span class="muted small">${p.source ? esc(p.source) : ''}</span></div>
+    <div class="company-figs wrap">
+      ${item('Enveloppe', p.envelope)}
+      ${item('Quantité', p.qty)}
+      ${item('PRU', p.pru)}
+      ${item('Cours (relevé)', p.price)}
+      ${item('+/- value', p.pnl != null ? (p.pnl >= 0 ? '+' : '') + fmtPct(p.pnl) : null, p.pnl >= 0 ? 'pos' : 'neg')}
+      ${item('Valeur', p.value)}
+      ${item('Poids', p.weight != null ? fmtPct(p.weight) : null)}
+      ${item('1er achat', p.firstBuy)}
+    </div>
+  </section>`;
 }
 
 function figuresTable(m, ccy) {
@@ -359,6 +436,7 @@ document.addEventListener('click', (e) => {
   if (!t) return;
   if (t.dataset.action === 'settings') return openSettings();
   if (t.dataset.action === 'close-settings') return closeSettings();
+  if (t.dataset.action === 'refresh-all') return refreshAll(Object.values(store.analyses).some((a) => !a.data));
   if (t.dataset.action === 'manual') {
     const sym = t.dataset.symbol;
     const a = newAnalysis(sym);
@@ -455,6 +533,8 @@ function openSettings() {
       store.analyses = { ...store.analyses, ...data.analyses };
       store.settings = { ...store.settings, ...data.settings };
       save(); closeSettings();
+      location.hash = '#/';
+      refreshAll(true);
     } catch (err) { alert('Fichier invalide.'); }
   });
 }
